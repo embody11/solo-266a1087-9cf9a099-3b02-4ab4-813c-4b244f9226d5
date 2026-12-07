@@ -1,10 +1,10 @@
-"""Flask 联调页：终端名单、续报开关、源试发、出口实收。"""
+"""Flask 联调页：终端名单、续报开关、源试发、出口实收、取证。"""
 import re
 
 from flask import Flask, jsonify, render_template, request
 
 
-def create_app(switch, senders, meta=None):
+def create_app(switch, senders, forensics=None, meta=None):
     app = Flask(__name__)
     meta = meta or {}
 
@@ -55,5 +55,25 @@ def create_app(switch, senders, meta=None):
     def api_reset():
         switch.reset()
         return jsonify({"ok": True})
+
+    @app.post("/api/forensics")
+    def api_forensic_start():
+        if forensics is None:
+            return jsonify({"ok": False, "message": "取证未装配"}), 503
+        body = request.get_json(force=True, silent=True) or {}
+        try:
+            snap = forensics.start(body.get("src", ""), body.get("egress", ""),
+                                   body.get("before", 8), body.get("after", 8),
+                                   body.get("wait", 5))
+        except Exception as e:
+            code = 409 if type(e).__name__ == "ForensicBusy" else 400
+            return jsonify({"ok": False, "message": str(e)}), code
+        return jsonify({"ok": True, "report": snap})
+
+    @app.get("/api/forensics")
+    def api_forensic_get():
+        if forensics is None:
+            return jsonify({"ok": False, "report": None}), 404
+        return jsonify({"ok": True, "report": forensics.snapshot()})
 
     return app

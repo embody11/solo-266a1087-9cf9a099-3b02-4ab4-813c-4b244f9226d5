@@ -14,7 +14,8 @@
   header .kv { color: #8fa1c4; }
   header .kv b { color: #cfe0ff; }
   main { padding: 16px 20px; display: grid; gap: 16px; }
-  section { background: #171f33; border: 1px solid #2a3550; border-radius: 8px; padding: 14px 16px; }
+  section {
+    background: #171f33; border: 1px solid #2a3550; border-radius: 8px; padding: 14px 16px; }
   section h2 { margin: 0 0 10px; font-size: 15px; color: #9fb4dd; }
   table { border-collapse: collapse; width: 100%; }
   th, td { border: 1px solid #2a3550; padding: 6px 8px; text-align: left; vertical-align: top; }
@@ -74,6 +75,7 @@
       <label>接入口<select id="f-ing"><option value="A">A</option><option value="B">B</option></select></label>
       <label>间隔 ms<input id="f-int" type="number" value="500" min="10" style="width:90px"></label>
       <label>数量（0=连续）<input id="f-cnt" type="number" value="0" min="0" style="width:90px"></label>
+      <span class="dim" style="font-size:12px">滚动记录 <b id="buf">-</b></span>
       <button onclick="addSender()">开始试发</button>
       <span class="msg" id="senderMsg"></span>
     </div>
@@ -89,13 +91,29 @@
   </section>
 
   <section>
-    <h2>④ 事件</h2>
+    <h2>④ 取证（先试发留下记录，再点取证；一次只开一份）</h2>
+    <div class="row">
+      <label>模拟源地址<input id="g-src" value="10.0.0.8" size="14"></label>
+      <label>出口<select id="g-eg"><option value="P1">P1</option><option value="P2">P2</option></select></label>
+      <label>前段取几包（1~32）<input id="g-before" type="number" value="8" min="1" max="32" style="width:90px"></label>
+      <label>后段跟踪几包（1~32）<input id="g-after" type="number" value="8" min="1" max="32" style="width:90px"></label>
+      <label>等待秒数<input id="g-wait" type="number" value="5" min="0.1" step="0.1" style="width:90px"></label>
+      <button onclick="startForensic()">开始取证</button>
+      <span class="msg" id="fmsg"></span>
+    </div>
+    <div id="forensicBox" class="dim" style="margin-top:10px">尚未取证。</div>
+  </section>
+
+  <section>
+    <h2>⑤ 事件</h2>
     <div id="events"></div>
   </section>
 </main>
 <script>
 let lastState = null;
 let built = false;
+let forensicTimer = null;
+let forensicSeen = null;
 
 function fmtTs(ts) {
   if (ts == null) return '-';
@@ -167,12 +185,96 @@ async function addSender() {
 async function stopSender(id) { await post('/api/senders/' + id + '/stop'); refresh(); }
 async function resetStats() { await post('/api/reset'); refresh(); }
 
+async function startForensic() {
+  const body = {src: document.getElementById('g-src').value,
+                egress: document.getElementById('g-eg').value,
+                before: Number(document.getElementById('g-before').value),
+                after: Number(document.getElementById('g-after').value),
+                wait: Number(document.getElementById('g-wait').value)};
+  const r = await post('/api/forensics', body);
+  const el = document.getElementById('fmsg');
+  if (r.body.ok) {
+    el.textContent = '取证 #' + r.body.report.id + ' 进行中';
+    el.className = 'msg ok';
+    forensicSeen = null;
+    pollForensic();
+  } else {
+    el.textContent = r.body.message || '取证失败';
+    el.className = 'msg bad';
+  }
+  refresh();
+}
+
+async function pollForensic() {
+  if (forensicTimer) { clearInterval(forensicTimer); forensicTimer = null; }
+  await fetchForensic();
+  forensicTimer = setInterval(fetchForensic, 1000);
+}
+
+async function fetchForensic() {
+  try {
+    const r = await fetch('/api/forensics');
+    const j = await r.json();
+    renderForensic(j.report);
+  } catch (e) { /* 下次再试 */ }
+}
+
+function fmtRx(r) {
+  if (r.rx) {
+    return '<span class="ok">收到</span><span class="dim"> ' + fmtTs(r.rx_ts) + '</span>';
+  }
+  if (r.segment === 'after' && forensicSeen && forensicSeen !== 'finished') {
+    return '<span class="dim">等待中</span>';
+  }
+  return '<span class="bad">未收到</span>';
+}
+
+function renderForensic(rep) {
+  const box = document.getElementById('forensicBox');
+  if (!rep) { box.innerHTML = '<span class="dim">尚未取证。</span>'; forensicSeen = null; return; }
+  forensicSeen = rep.status;
+  const head = '<div style="margin-bottom:8px">' +
+    '<b>取证 #' + rep.id + '</b> 源 <code>' + rep.src + '</code> 出口 <b>' + rep.egress + '</b>' +
+    ' · ' + (rep.status === 'running'
+      ? '<span class="ok">进行中</span> 剩余 ' + rep.remaining + 's'
+      : '<span class="dim">已到期冻结</span>') +
+    '<br>前段锁定 <b>' + rep.before_locked + '</b> 包（请求 ' + rep.before_requested +
+      (rep.before_locked < rep.before_requested ? '<span class="bad">，留存不足仅取实际条数</span>' : '') + '）' +
+    ' · 后段跟踪 <b>' + rep.after_tracked + '</b>/' + rep.after_requested + ' 包' +
+    ' · 等待 ' + rep.wait + 's' +
+    '<br>' + (rep.status === 'running'
+      ? '<span class="dim">到期时结算</span>'
+      : '<b class="' + (rep.after_missing ? 'bad' : 'ok') + '">后段还缺 ' + rep.after_missing + ' 包</b>') +
+    ' · 已选中该出口却未实收 <b class="' + (rep.selected_no_rx_count ? 'bad' : 'ok') + '">' +
+      rep.selected_no_rx_count + '</b> 包' +
+    (rep.selected_no_rx_count
+      ? '<span class="dim">：' + rep.selected_no_rx.map(x =>
+          (x.segment === 'before' ? '前' : '后') + '#' + x.seq + '/口' + x.ingress).join('、') + '</span>'
+      : '') +
+    '</div>';
+  const rows = rep.rows.map((r, i) =>
+    '<tr><td>' + (i + 1) + '</td>' +
+    '<td>' + (r.segment === 'before' ? '<span class="dim">前段</span>' : '后段') + '</td>' +
+    '<td>#' + (r.seq == null ? '-' : r.seq) + (r.run ? ' <span class="dim">(试发' + r.run + ')</span>' : '') + '</td>' +
+    '<td>' + (r.ingress || '-') + '</td>' +
+    '<td>' + (r.selected ? '<span class="ok">是</span>' : '<span class="dim">否</span>') + '</td>' +
+    '<td>' + fmtRx(r) + '</td></tr>').join('');
+  box.innerHTML = head +
+    '<div class="log"><table><thead><tr><th>#</th><th>段</th><th>包号</th><th>接入口</th>' +
+    '<th>当时选中该出口</th><th>UDP 实收</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+    (rep.status === 'running'
+      ? '<div class="dim" style="font-size:12px;margin-top:4px">后段等待期内到达的包与实收会持续补记；到期后不再改动。</div>' : '');
+}
+
 function update(st) {
   document.getElementById('group').textContent = st.group;
   document.getElementById('ri').textContent = (st.meta && st.meta.report_interval) || '-';
   document.getElementById('to').textContent = st.sub_timeout;
   document.getElementById('ing').textContent =
     Object.entries(st.ingress).map(([n, i]) => n + '(收' + i.rx + '/弃' + i.ignored + ')').join(' ');
+  document.getElementById('buf').textContent =
+    st.pkt_buffer.size + '/' + st.pkt_buffer.max +
+    (st.pkt_buffer.sources.length ? '（' + st.pkt_buffer.sources.map(s => s).join(' ') + '）' : '');
 
   for (const [name, t] of Object.entries(st.terminals)) {
     const sub = document.getElementById('sub-' + name);
@@ -227,6 +329,8 @@ async function refresh() {
 }
 refresh();
 setInterval(refresh, 1000);
+fetchForensic();
+setInterval(fetchForensic, 1000);
 </script>
 </body>
 </html>

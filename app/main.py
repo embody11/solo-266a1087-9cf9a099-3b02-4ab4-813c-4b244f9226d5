@@ -8,6 +8,7 @@
 """
 import os
 
+from .forensics import ForensicManager
 from .senders import SenderManager
 from .switch import Switch
 from .terminals import TerminalAgents
@@ -36,15 +37,17 @@ def build():
             sw.add_terminal(t, pname)
     agents = TerminalAgents(sw, report_interval=report_interval)
     senders = SenderManager(sw)
+    forensics = ForensicManager(sw)
+    sw.forensics = forensics
     meta = {"report_interval": report_interval}
-    return sw, agents, senders, meta
+    return sw, agents, senders, forensics, meta
 
 
 def main():
-    sw, agents, senders, meta = build()
+    sw, agents, senders, forensics, meta = build()
     sw.start()
     agents.start()
-    app = create_app(sw, senders, meta=meta)
+    app = create_app(sw, senders, forensics, meta=meta)
     web_port = int(os.environ.get("WEB_PORT", "8080"))
     app.run(host="0.0.0.0", port=web_port, threaded=True)
 

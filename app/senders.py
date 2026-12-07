@@ -39,12 +39,13 @@ class SenderManager:
     def _loop(self, rec):
         addr = self.switch.ingress[rec["ingress"]]["addr"]
         seq = 0
+        payload_base = {"type": "data", "src": rec["src"],
+                        "group": self.switch.group, "run": rec["id"]}
         while not rec["stop"].is_set():
             if rec["count"] and seq >= rec["count"]:
                 break
             seq += 1
-            msg = {"type": "data", "src": rec["src"],
-                   "group": self.switch.group, "seq": seq}
+            msg = dict(payload_base, seq=seq)
             try:
                 self._sock.sendto(json.dumps(msg).encode(), addr)
             except OSError:

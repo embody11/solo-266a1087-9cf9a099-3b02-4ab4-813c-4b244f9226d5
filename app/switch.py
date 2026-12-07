@@ -17,7 +17,8 @@ import time
 from collections import deque
 
 DEFAULT_GROUP = "239.10.10.10"
-MAX_LIST = 128  # 名单最大条数
+MAX_LIST = 128          # 名单最大条数
+MAX_RECORDS = 128       # 取证滚动记录：各源共用，最多 128 条
 
 
 def _now():
@@ -37,6 +38,11 @@ class Switch:
         self.ports = {}
         # 接入口：addr / rx / ignored
         self.ingress = {}
+        # 取证：常驻滚动记录（所有源共用）+ 每源试发轮次号；取证管理器可选挂接
+        self.pkt_buf = deque(maxlen=MAX_RECORDS)
+        self._arr = 0          # 单调到达序号（取证前/后段边界）
+        self._run = {}         # 源地址 -> 试发轮次号（同源再次试发区分两次）
+        self.forensics = None
         self.events = deque(maxlen=log_len)
         self.log_len = log_len
         self._send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -125,9 +131,28 @@ class Switch:
         in_list = src in sub["sources"]
         return in_list if sub["mode"] == "include" else not in_list
 
+    def _record(self, src, ingress_name, msg, targets):
+        """合法数据包进入常驻滚动记录；同源用 uid（到达序号）区分每一包。"""
+        run = int(msg.get("run") or 0)
+        if run:
+            self._run[src] = run
+        else:
+            run = self._run.get(src, 0)
+        self._arr += 1
+        rec = {
+            "uid": self._arr, "arr": self._arr, "src": src,
+            "seq": msg.get("seq"), "run": run, "ingress": ingress_name,
+            "ts": _now(), "targets": list(targets),
+        }
+        self.pkt_buf.append(rec)
+        if self.forensics is not None:
+            self.forensics.on_packet(rec)
+        return rec
+
     def handle_data(self, ingress_name, msg):
         src = msg.get("src")
         group = msg.get("group")
+        rec = None
         with self.lock:
             ing = self.ingress.get(ingress_name)
             if ing is not None:
@@ -152,10 +177,12 @@ class Switch:
                         break
             for pname in targets:
                 self.ports[pname]["tx_count"] += 1
+            rec = self._record(src, ingress_name, msg, targets)
         out = dict(msg)
         out["src"] = src
         out["ingress"] = ingress_name
-        out["fwd_ts"] = _now()
+        out["fwd_ts"] = rec["ts"]
+        out["uid"] = rec["uid"]
         data = json.dumps(out).encode()
         for pname in targets:
             try:
@@ -181,10 +208,14 @@ class Switch:
                 port["rx_count"] += 1
                 for t in port["terminals"]:  # 同口各终端共享该份拷贝
                     port["term_rx"][t] += 1
-                port["rx"].appendleft({
+                rrec = {
                     "ts": _now(), "src": msg.get("src"),
                     "seq": msg.get("seq"), "ingress": msg.get("ingress"),
-                })
+                    "uid": msg.get("uid"),
+                }
+                port["rx"].appendleft(rrec)
+                if self.forensics is not None:
+                    self.forensics.on_port_rx(pname, rrec)
 
     # ---------------- 控制口 / 接入口 ----------------
     def _control_loop(self, sock):
@@ -280,6 +311,10 @@ class Switch:
             for i in self.ingress.values():
                 i["rx"] = 0
                 i["ignored"] = 0
+            self.pkt_buf.clear()
+            self._run.clear()
+            if self.forensics is not None:
+                self.forensics.reset()
             self.events.clear()
 
     def state(self):
@@ -308,5 +343,9 @@ class Switch:
             return {
                 "group": self.group, "sub_timeout": self.sub_timeout,
                 "terminals": terms, "ports": ports, "ingress": ingress,
+                "pkt_buffer": {
+                    "size": len(self.pkt_buf), "max": MAX_RECORDS,
+                    "sources": sorted({r["src"] for r in self.pkt_buf}),
+                },
                 "events": list(self.events)[:80], "now": now,
             }
